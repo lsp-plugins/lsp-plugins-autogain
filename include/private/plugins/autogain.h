@@ -1,6 +1,6 @@
 /*
- * Copyright (C) 2025 Linux Studio Plugins Project <https://lsp-plug.in/>
- *           (C) 2025 Vladimir Sadovnikov <sadko4u@gmail.com>
+ * Copyright (C) 2026 Linux Studio Plugins Project <https://lsp-plug.in/>
+ *           (C) 2026 Vladimir Sadovnikov <sadko4u@gmail.com>
  *
  * This file is part of lsp-plugins-autogain
  * Created on: 21 сен 2023 г.
@@ -70,11 +70,16 @@ namespace lsp
                     // DSP processing modules
                     dspu::Bypass            sBypass;            // Bypass
                     dspu::Delay             sDelay;             // Delay
+                    dspu::Filter            sInWeighting;       // Input weighting filter
+                    dspu::Filter            sOutWeighting;      // Output weighting filter
+                    dspu::Filter            sScWeighting;       // Sidechain weighting filter
 
                     float                  *vIn;                // Input signal
                     float                  *vScIn;              // Sidechain input
                     float                  *vShmIn;             // Shared memory input
                     float                  *vOut;               // Output signal
+
+                    float                  *vWeighted;          // Weighted signal
                     float                  *vBuffer;            // Temporary buffer for audio processing
 
                     plug::IPort            *pIn;                // Input port
@@ -99,8 +104,9 @@ namespace lsp
                 dspu::LoudnessMeter     sSScMeter;          // Sidechain loudness metering for the short period
                 dspu::AutoGain          sAutoGain;          // Auto-gain
 
-                size_t                  nChannels;          // Number of channels
-                size_t                  enScMode;           // Sidechain mode
+                uint32_t                nChannels;          // Number of channels
+                uint32_t                enScMode;           // Sidechain mode
+                dspu::filter_type_t     enWeighting;        // Weighting mode
                 bool                    bSidechain;         // Sidechain is available
                 channel_t              *vChannels;          // Delay channels
 
@@ -157,7 +163,7 @@ namespace lsp
                 uint8_t                *pData;              // Allocated data
 
             protected:
-                static dspu::bs::weighting_t    decode_weighting(size_t weighting);
+                static dspu::filter_type_t      decode_weighting(size_t weighting);
                 meta::autogain::scmode_t        decode_sidechain_mode(size_t mode);
 
             protected:
