@@ -1,6 +1,6 @@
 /*
- * Copyright (C) 2025 Linux Studio Plugins Project <https://lsp-plug.in/>
- *           (C) 2025 Vladimir Sadovnikov <sadko4u@gmail.com>
+ * Copyright (C) 2026 Linux Studio Plugins Project <https://lsp-plug.in/>
+ *           (C) 2026 Vladimir Sadovnikov <sadko4u@gmail.com>
  *
  * This file is part of lsp-plugins-autogain
  * Created on: 21 сен 2023 г.
@@ -65,6 +65,7 @@ namespace lsp
             // Compute the number of audio channels by the number of inputs
             nChannels       = 0;
             enScMode        = meta::autogain::SCMODE_INTERNAL;
+            enWeighting     = dspu::FLT_NONE;
             bSidechain      = false;
             for (const meta::port_t *p = meta->ports; p->id != NULL; ++p)
                 if (meta::is_audio_out_port(p))
@@ -161,6 +162,7 @@ namespace lsp
                 szof_graph +        // vTimePoints
                 szof_graph +        // vIDisplay
                 nChannels * (
+                    szof_buffer +   // vWeighted
                     szof_buffer     // vBuffer
                 );
 
@@ -195,21 +197,37 @@ namespace lsp
 
             for (size_t i=0; i < nChannels; ++i)
             {
-                channel_t *c            = &vChannels[i];
+                channel_t * const c     = &vChannels[i];
 
                 c->sBypass.construct();
                 c->sDelay.construct();
+
+                c->sInWeighting.construct();
+                c->sOutWeighting.construct();
+                c->sScWeighting.construct();
 
                 c->vIn                  = NULL;
                 c->vScIn                = NULL;
                 c->vOut                 = NULL;
 
+                c->vWeighted            = advance_ptr_bytes<float>(ptr, szof_buffer);
                 c->vBuffer              = advance_ptr_bytes<float>(ptr, szof_buffer);
 
                 c->pIn                  = NULL;
                 c->pScIn                = NULL;
                 c->pShmIn               = NULL;
                 c->pOut                 = NULL;
+            }
+
+            for (size_t i=0; i < nChannels; ++i)
+            {
+                channel_t * const c     = &vChannels[i];
+                if (!c->sInWeighting.init(NULL))
+                    return;
+                if (!c->sOutWeighting.init(NULL))
+                    return;
+                if (!c->sScWeighting.init(NULL))
+                    return;
             }
 
             // Bind ports
@@ -327,9 +345,12 @@ namespace lsp
             {
                 for (size_t i=0; i<nChannels; ++i)
                 {
-                    channel_t *c    = &vChannels[i];
+                    channel_t * const c    = &vChannels[i];
                     c->sDelay.destroy();
                     c->sBypass.destroy();
+                    c->sInWeighting.destroy();
+                    c->sOutWeighting.destroy();
+                    c->sScWeighting.destroy();
                 }
                 vChannels   = NULL;
             }
@@ -376,27 +397,30 @@ namespace lsp
             // Update sample rate for the bypass processors
             for (size_t i=0; i<nChannels; ++i)
             {
-                channel_t *c    = &vChannels[i];
+                channel_t * const c     = &vChannels[i];
                 c->sDelay.init(max_delay);
                 c->sBypass.init(sr);
+                c->sInWeighting.set_sample_rate(sr);
+                c->sOutWeighting.set_sample_rate(sr);
+                c->sScWeighting.set_sample_rate(sr);
             }
         }
 
-        dspu::bs::weighting_t autogain::decode_weighting(size_t weighting)
+        dspu::filter_type_t autogain::decode_weighting(size_t weighting)
         {
             switch (weighting)
             {
-                case meta::autogain::WEIGHT_A:  return dspu::bs::WEIGHT_A;
-                case meta::autogain::WEIGHT_B:  return dspu::bs::WEIGHT_B;
-                case meta::autogain::WEIGHT_C:  return dspu::bs::WEIGHT_C;
-                case meta::autogain::WEIGHT_D:  return dspu::bs::WEIGHT_D;
-                case meta::autogain::WEIGHT_K:  return dspu::bs::WEIGHT_K;
+                case meta::autogain::WEIGHT_A:  return dspu::FLT_A_WEIGHTED;
+                case meta::autogain::WEIGHT_B:  return dspu::FLT_B_WEIGHTED;
+                case meta::autogain::WEIGHT_C:  return dspu::FLT_C_WEIGHTED;
+                case meta::autogain::WEIGHT_D:  return dspu::FLT_D_WEIGHTED;
+                case meta::autogain::WEIGHT_K:  return dspu::FLT_K_WEIGHTED;
                 case meta::autogain::WEIGHT_NONE:
                 default:
                     break;
             }
 
-            return dspu::bs::WEIGHT_NONE;
+            return dspu::FLT_NONE;
         }
 
         meta::autogain::scmode_t autogain::decode_sidechain_mode(size_t mode)
@@ -441,8 +465,7 @@ namespace lsp
 
         void autogain::update_settings()
         {
-            bool bypass                     = pBypass->value() >= 0.5f;
-            dspu::bs::weighting_t weight    = decode_weighting(pWeighting->value());
+            const bool bypass               = pBypass->value() >= 0.5f;
 
             // Update level
             fLevel                          = dspu::db_to_gain(pLevel->value());
@@ -466,24 +489,52 @@ namespace lsp
                 dspu::db_to_gain(pAmpGain->value()),
                 pAmpOn->value() >= 0.5f);
 
-            // Set measuring period
+            // Configure weighting filters
+            const dspu::filter_type_t weighting = decode_weighting(pWeighting->value());
+            if (weighting != enWeighting)
+            {
+                dspu::filter_params_t fp;
+                fp.nType        = weighting;
+                fp.nSlope       = 0;
+                fp.fFreq        = 0.0f;
+                fp.fFreq2       = 0.0f;
+                fp.fGain        = GAIN_AMP_0_DB;
+                fp.fQuality     = 0.0f;
+
+                for (size_t i=0; i<nChannels; ++i)
+                {
+                    channel_t * const c     = &vChannels[i];
+                    c->sInWeighting.update(&fp);
+                    c->sInWeighting.clear();
+
+                    c->sOutWeighting.update(&fp);
+                    c->sOutWeighting.clear();
+
+                    c->sScWeighting.update(&fp);
+                    c->sScWeighting.clear();
+                }
+
+                enWeighting     = weighting;
+            }
+
+            // Set measuring period, we use custom weighting filters for better performance
             float l_period                  = pLPeriod->value();
             float s_period                  = pSPeriod->value();
 
             sLInMeter.set_period(l_period);
             sSInMeter.set_period(s_period);
-            sLInMeter.set_weighting(weight);
-            sSInMeter.set_weighting(weight);
+            sLInMeter.set_weighting(dspu::bs::WEIGHT_NONE);
+            sSInMeter.set_weighting(dspu::bs::WEIGHT_NONE);
 
             sLOutMeter.set_period(l_period);
             sSOutMeter.set_period(s_period);
-            sLOutMeter.set_weighting(weight);
-            sSOutMeter.set_weighting(weight);
+            sLOutMeter.set_weighting(dspu::bs::WEIGHT_NONE);
+            sSOutMeter.set_weighting(dspu::bs::WEIGHT_NONE);
 
             sLScMeter.set_period(l_period);
             sSScMeter.set_period(s_period);
-            sLScMeter.set_weighting(weight);
-            sSScMeter.set_weighting(weight);
+            sLScMeter.set_weighting(dspu::bs::WEIGHT_NONE);
+            sSScMeter.set_weighting(dspu::bs::WEIGHT_NONE);
 
             if (nChannels > 1)
             {
@@ -535,7 +586,7 @@ namespace lsp
             // Update bypass
             for (size_t i=0; i<nChannels; ++i)
             {
-                channel_t *c            = &vChannels[i];
+                channel_t * const c     = &vChannels[i];
                 c->sDelay.set_delay(lookahead);
                 c->sBypass.set_bypass(bypass);
             }
@@ -551,7 +602,7 @@ namespace lsp
 
             for (size_t offset=0; offset < samples; )
             {
-                size_t to_do    = lsp_min(samples - offset, BUFFER_SIZE);
+                const size_t to_do  = lsp_min(samples - offset, BUFFER_SIZE);
 
                 measure_input_loudness(to_do);
                 compute_gain_correction(to_do);
@@ -604,11 +655,11 @@ namespace lsp
             {
                 case meta::autogain::SCMODE_CONTROL_SC:
                 case meta::autogain::SCMODE_MATCH_SC:
-                    return (c->vScIn != NULL) ? c->vScIn : vEmptyBuffer;
+                    return c->vScIn;
 
                 case meta::autogain::SCMODE_CONTROL_LINK:
                 case meta::autogain::SCMODE_MATCH_LINK:
-                    return (c->vShmIn != NULL) ? c->vShmIn : vEmptyBuffer;
+                    return c->vShmIn;
 
                 case meta::autogain::SCMODE_INTERNAL:
                     return c->vIn;
@@ -624,18 +675,46 @@ namespace lsp
             // Bind channels for analysis
             for (size_t i=0; i<nChannels; ++i)
             {
-                channel_t *c    = &vChannels[i];
+                channel_t * const c = &vChannels[i];
 
-                sLInMeter.bind(i, NULL, c->vIn, 0);
-                sSInMeter.bind(i, NULL, c->vIn, 0);
+                // Apply input weighting of the signal
+                if (enWeighting != dspu::FLT_NONE)
+                {
+                    c->sInWeighting.process(c->vWeighted, c->vIn, samples);
+                    sLInMeter.bind(i, NULL, c->vWeighted, 0);
+                    sSInMeter.bind(i, NULL, c->vWeighted, 0);
+                }
+                else
+                {
+                    sLInMeter.bind(i, NULL, c->vIn, 0);
+                    sSInMeter.bind(i, NULL, c->vIn, 0);
+                }
 
                 // Process sidechain signal
                 const float *in_buf     = select_buffer(c);
-                dsp::lramp2(c->vBuffer, in_buf, fOldPreamp, fPreamp, samples);
+                if (in_buf != NULL)
+                {
+                    if (fOldPreamp != fPreamp)
+                        dsp::lramp2(c->vBuffer, in_buf, fOldPreamp, fPreamp, samples);
+                    else
+                        dsp::mul_k3(c->vBuffer, in_buf, fPreamp, samples);
 
-                // Bind sidechain meters
-                sLScMeter.bind(i, NULL, c->vBuffer, 0);
-                sSScMeter.bind(i, NULL, c->vBuffer, 0);
+                    if (enWeighting != dspu::FLT_NONE)
+                        c->sScWeighting.process(c->vBuffer, c->vBuffer, samples);
+                    sLScMeter.bind(i, NULL, c->vBuffer, 0);
+                    sSScMeter.bind(i, NULL, c->vBuffer, 0);
+                }
+                else if (enWeighting != dspu::FLT_NONE)
+                {
+                    c->sScWeighting.process(c->vBuffer, vEmptyBuffer, samples);
+                    sLScMeter.bind(i, NULL, c->vBuffer, 0);
+                    sSScMeter.bind(i, NULL, c->vBuffer, 0);
+                }
+                else
+                {
+                    sLScMeter.bind(i, NULL, vEmptyBuffer, 0);
+                    sSScMeter.bind(i, NULL, vEmptyBuffer, 0);
+                }
             }
             fOldPreamp  = fPreamp;
 
@@ -734,13 +813,22 @@ namespace lsp
             // Apply gain correction to each channel
             for (size_t i=0; i<nChannels; ++i)
             {
-                channel_t *c    = &vChannels[i];
+                channel_t * const c    = &vChannels[i];
 
                 c->sDelay.process(c->vBuffer, c->vBuffer, samples);     // Apply lookahead to the delay
                 dsp::mul3(c->vBuffer, c->vIn, vGainBuffer, samples);    // Apply VCA control
 
-                sLOutMeter.bind(i, NULL, c->vBuffer, 0);
-                sSOutMeter.bind(i, NULL, c->vBuffer, 0);
+                if (enWeighting != dspu::FLT_NONE)
+                {
+                    c->sOutWeighting.process(c->vWeighted, c->vBuffer, samples); // Apply weighting
+                    sLOutMeter.bind(i, NULL, c->vWeighted, 0);
+                    sSOutMeter.bind(i, NULL, c->vWeighted, 0);
+                }
+                else
+                {
+                    sLOutMeter.bind(i, NULL, c->vBuffer, 0);
+                    sSOutMeter.bind(i, NULL, c->vBuffer, 0);
+                }
             }
 
             sLOutMeter.process(vLBuffer, samples, dspu::bs::DBFS_TO_LUFS_SHIFT_GAIN);
@@ -1005,6 +1093,7 @@ namespace lsp
 
             v->write("nChannels", nChannels);
             v->write("enScMode", enScMode);
+            v->write("enWeighting", enWeighting);
             v->write("bSidechain", bSidechain);
 
             v->begin_array("vChannels", vChannels, nChannels);
@@ -1016,6 +1105,9 @@ namespace lsp
                     {
                         v->write_object("sBypass", &c->sBypass);
                         v->write_object("sDelay", &c->sDelay);
+                        v->write_object("sInWeighting", &c->sInWeighting);
+                        v->write_object("sOutWeighting", &c->sOutWeighting);
+                        v->write_object("sScWeighting", &c->sScWeighting);
 
                         v->write("vIn", c->vIn);
                         v->write("vScIn", c->vScIn);
